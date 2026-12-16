@@ -1,0 +1,6 @@
+{
+  "name": "product-app",
+  "private": true,
+  "type": "module",
+  "main": "server.ts"
+}
