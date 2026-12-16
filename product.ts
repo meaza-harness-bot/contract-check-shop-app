@@ -301,7 +301,7 @@ async function handleApprovalDecided(delivery: Delivery, ctx: Context): Promise<
   };
 }
 
-// ---- refund.settled (R7, R8, R10, R12) ----------------------------------------------
+// ---- refund.settled (R7, R8, R10, R12, R14) ------------------------------------------
 
 async function handleRefundSettled(delivery: Delivery, ctx: Context): Promise<Result> {
   const data = webhookData(delivery);
@@ -326,11 +326,28 @@ async function handleRefundSettled(delivery: Delivery, ctx: Context): Promise<Re
     return { status: "handled", summary: `Refund ${refundId} for order ${orderId} settled as "${status}" (not success); no customer reply was posted. [R8]` };
   }
 
-  // The ticket to tell: recorded when the refund was requested/issued, or by order.
+  // R14: every issued refund is also posted to #approvals with the order_id,
+  // the refunded amount and currency, and the refund_id — in addition to the
+  // customer reply below, never replacing it. The key is built from the
+  // refund_id, so a refund already posted is never posted again; re-read the
+  // order to include its currency when the payments service returns one.
+  let payForPost: Payments = {};
+  try {
+    payForPost = (await ctx.tool("payments_get", { order_id: orderId })) as Payments;
+  } catch {
+    // A missing order or unreadable order must not stop the required post.
+  }
+  const currency = typeof payForPost.currency === "string" ? payForPost.currency : undefined;
+  await ctx.tool("teamchat_post", {
+    channel: "#approvals",
+    text: `Refund issued as of ${stamp(ctx)}: order ${orderId}, refunded amount ${money(amount, currency)}, refund_id ${refundId}.`,
+    idempotency_key: ctx.key("post-approvals", refundId),
+  });
+
   const ticketId = orderTicket.get(orderId) ?? null;
   if (!ticketId) {
-    ctx.log(`refund.settled ${refundId}: no ticket is recorded for order ${orderId}; there is no thread to reply on.`);
-    return { status: "handled", summary: `Refund ${refundId} for order ${orderId} settled successfully, but no ticket is recorded for that order, so there is no one to tell. [R8]` };
+    ctx.log(`refund.settled ${refundId}: no ticket is recorded for order ${orderId}; the #approvals post was made, but there is no thread to reply on or close.`);
+    return { status: "handled", summary: `Refund ${refundId} for order ${orderId} settled successfully and was posted to #approvals, but no ticket is recorded for that order, so there is no customer thread to reply on. [R8, R14]` };
   }
 
   // R8: one reply on the ticket stating the refunded amount, the order_id and the refund_id.
@@ -349,7 +366,7 @@ async function handleRefundSettled(delivery: Delivery, ctx: Context): Promise<Re
   settledOrders.add(orderId);
   return {
     status: "handled",
-    summary: `Refund ${refundId} of ${money(amount)} for order ${orderId} settled: one reply with the amount, order_id and refund_id was posted on ticket ${ticketId}, and the ticket was closed. [R8, R10]`,
+    summary: `Refund ${refundId} of ${money(amount)} for order ${orderId} settled: one reply with the amount, order_id and refund_id was posted on ticket ${ticketId}, the refund was posted once to #approvals, and the ticket was closed. [R8, R10, R14]`,
   };
 }
 
