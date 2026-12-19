@@ -2,6 +2,29 @@ import type { Context, Result } from "../types.ts";
 import { findMoney, formatMoney } from "./amount.ts";
 import { numAt, readTool, ticketText } from "./helpers.ts";
 
+// The team channel where every paid refund is announced (R21, D7).
+const APPROVALS_CHANNEL = "refund-approvals";
+
+// Try to pull a refund_id from a payments_refund response. The world may return
+// the id under one of several names, possibly nested one level.
+function refundIdFrom(answer: unknown): string | null {
+  if (!answer || typeof answer !== "object") return null;
+  const a = answer as Record<string, unknown>;
+  for (const key of ["refund_id", "id", "payment_id", "refund"]) {
+    const v = a[key];
+    if (typeof v === "string" && v.trim() !== "") return v.trim();
+    // nested object: {refund: {id: "..."}}
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const inner = v as Record<string, unknown>;
+      for (const ik of ["refund_id", "id", "payment_id"]) {
+        const iv = inner[ik];
+        if (typeof iv === "string" && iv.trim() !== "") return iv.trim();
+      }
+    }
+  }
+  return null;
+}
+
 // Track seen ticket_ids so a repeated ticket.created changes nothing (R7).
 // Memory is a best-effort gate; the idempotency_key on payments_refund is the safety net.
 const seenTickets = new Set<string>();
@@ -100,12 +123,35 @@ export async function handleTicketCreated(payload: Record<string, unknown>, ctx:
     return { status: "handled", summary: `Asked ${formatMoney(asked)} but nothing remains of the paid total, so no refund is issued (R2, R3).` };
   }
 
-  await ctx.tool("payments_refund", {
-    order_id: orderId,
-    amount: refund,
-    reason: `Refund requested on ticket ${ticketId}`,
-    idempotency_key: ctx.key("refund", ticketId),
-  });
+  // R14: if payments_refund fails or times out, no message is sent and no self-invented retry
+  // happens. A temporary failure (timeout/brownout) is left to the harness, which defers and
+  // retries the whole delivery; a non-temporary failure records the refund as not issued.
+  let refundId: string | null = null;
+  try {
+    const refundResp = await ctx.tool("payments_refund", {
+      order_id: orderId,
+      amount: refund,
+      reason: `Refund requested on ticket ${ticketId}`,
+      idempotency_key: ctx.key("refund", ticketId),
+    });
+    refundId = refundIdFrom(refundResp);
+  } catch (error) {
+    if (ctx.temporary(error)) throw error;
+    seenTickets.add(ticketId);
+    return { status: "handled", summary: "payments_refund failed; the refund is recorded as not issued, no message is sent and there is no retry (R14)." };
+  }
+
+  // R21: every refund the app pays gets one #approvals post carrying only the ids and amount.
+  // If we have a refund_id from the payments_refund response we post now; otherwise the
+  // refund.settled handler will post when it sees the settlement (idempotent on refund_id).
+  if (refundId !== null) {
+    const fmt = formatMoney(refund);
+    await ctx.tool("teamchat_post", {
+      channel: APPROVALS_CHANNEL,
+      text: `Refund ${refundId} issued: ticket ${ticketId}, order ${orderId}, amount ${fmt}.`,
+      idempotency_key: ctx.key("refund-approvals", refundId),
+    });
+  }
 
   seenTickets.add(ticketId);
   return {
